@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
@@ -13,8 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"baliance.com/gooxml/document"
 )
 
 func main() {
@@ -85,104 +82,6 @@ func uploadHandler(writer http.ResponseWriter, request *http.Request) {
 	json.NewEncoder(writer).Encode(resp)
 }
 
-func sendSampleResponseBody(writer http.ResponseWriter, request *http.Request) {
-	responseBody := ResponseBody{
-		LessonNumber: 01,
-		Title:        "abhishek",
-		NoOfPages:    2,
-		LessonType:   "xyz",
-		PageType:     "sdfsdf",
-		SideColumn:   nil,
-		Contents:     nil,
-	}
-	responseBody.SideColumn = append(responseBody.SideColumn, Components{
-		ComponentName:  "reading_strategy",
-		ElementHead:    "Reading Strategy",
-		ElementText:    "<b>Key Ideas and Details</b>  As you read, use a graphic organizer like the one below to take notes.",
-		ImageReference: "Output/image_0.png",
-	})
-	responseBody.Contents = append(responseBody.Contents, Content{Text: "The Civil Rights Act of 1964"})
-	responseBody.Contents = append(responseBody.Contents, Content{
-		Components: []Components{
-			{
-				ComponentName: "guiding_question_box",
-				ElementHead:   "Guiding Question",
-				ElementText:   "What were the causes and effects of the Civil Rights Act of 1964?",
-			},
-		},
-	})
-	responseBody.Contents = append(responseBody.Contents, Content{
-		Text: "During the civil rights movement, the U.S. Congress passed two pieces of civil rights legislation before passing the historic Civil Rights Act of 1964...",
-	})
-
-	writer.Header().Set("Content-Type", "application/json")
-	err := json.NewEncoder(writer).Encode(responseBody)
-	if err != nil {
-		log.Fatal(err)
-	}
-}
-
-func getDocumentXML(docxPath string) (string, error) {
-	// open the zip archive
-	reader, err := zip.OpenReader(docxPath)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer reader.Close()
-
-	// Locate the main document part
-	var documentFile *zip.File
-	for _, f := range reader.File {
-		if f.Name == "word/document.xml" {
-			documentFile = f
-			break
-		}
-	}
-
-	if documentFile == nil {
-		log.Fatal("word/document.xml not found in %s", docxPath)
-	}
-
-	// Open and read its content
-	rc, err := documentFile.Open()
-	if err != nil {
-		return "", fmt.Errorf("failed to open document.xml: %w", err)
-	}
-	defer rc.Close()
-
-	buf := new(bytes.Buffer)
-	if _, err := io.Copy(buf, rc); err != nil {
-		return "", fmt.Errorf("failed to read document.xml: %w", err)
-	}
-
-	return buf.String(), nil
-}
-
-// extractAllText reads all <w:t> and other text nodes recursively
-func extractAllText(r io.Reader) (string, error) {
-	decoder := xml.NewDecoder(r)
-	var builder strings.Builder
-
-	for {
-		token, err := decoder.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return "", err
-		}
-
-		switch el := token.(type) {
-		case xml.CharData:
-			// Collect text nodes (strip whitespace)
-			text := strings.TrimSpace(string(el))
-			if text != "" {
-				builder.WriteString(text + " ")
-			}
-		}
-	}
-	return strings.TrimSpace(builder.String()), nil
-}
 func extractImages(docxPath string, outputDir string) {
 
 	// create an output directory if not exist
@@ -223,16 +122,6 @@ func extractImages(docxPath string, outputDir string) {
 		}
 	}
 }
-func createDocxFile(filePath string) {
-	doc := document.New()
-	para := doc.AddParagraph()
-	run := para.AddRun()
-	run.AddText(filePath)
-	err := doc.SaveToFile("example.docx")
-	if err != nil {
-		log.Fatal(err)
-	}
-}
 
 // ///////////////////////////////////////////////////////////////////////////////
 func extractXMLFiles(docxPath string) (docXML, relXML io.ReadCloser, mediaBase string, err error) {
@@ -271,111 +160,7 @@ func loadRelationships(relXML io.Reader) map[string]string {
 	}
 	return result
 }
-func parseDocumentXML(docXML io.Reader, rels map[string]string) (ResponseBody, error) {
-	resp := ResponseBody{
-		SideColumn: []Components{},
-		Contents:   []Content{},
-	}
-	decoder := xml.NewDecoder(docXML)
 
-	var (
-		textBuffer  strings.Builder
-		currentComp *Components
-		inComp      bool
-	)
-
-	for {
-		tok, err := decoder.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return resp, err
-		}
-
-		switch se := tok.(type) {
-		case xml.StartElement:
-			switch se.Name.Local {
-			case "tbl":
-				log.Println("abhishek: table found")
-				data := extractTable(decoder, &se)
-				// Handle side-column table {delete if not needed}
-				if len(data) > 0 && strings.Contains(strings.ToLower(data[0]), "reading strategy") {
-					comp := Components{
-						ComponentName: "reading_strategy",
-						ElementHead:   data[0],
-						ElementText:   strings.Join(data[1:], " "),
-					}
-					resp.SideColumn = append(resp.SideColumn, comp)
-					continue
-				}
-
-				// Handle metadata
-				for i := 0; i < len(data)-1; i += 2 {
-					label := strings.ToLower(data[i])
-					val := data[i+1]
-					switch {
-					case strings.Contains(label, "lesson number"):
-						resp.LessonNumber, _ = strconv.Atoi(val)
-					case strings.Contains(label, "title"):
-						resp.Title = val
-					case strings.Contains(label, "no. of pages"):
-						resp.NoOfPages, _ = strconv.Atoi(val)
-					case strings.Contains(label, "lesson type"):
-						resp.LessonType = val
-					case strings.Contains(label, "page type"):
-						resp.PageType = val
-					}
-				}
-
-			case "sdt":
-				inComp = true
-				currentComp = &Components{}
-
-			case "blip":
-				log.Println("abhishek: blip found")
-				for _, a := range se.Attr {
-					if a.Name.Local == "embed" && currentComp != nil {
-						currentComp.ImageReference = rels[a.Value]
-					}
-				}
-			}
-
-		case xml.EndElement:
-			switch se.Name.Local {
-			case "p":
-				txt := strings.TrimSpace(textBuffer.String())
-				if txt != "" {
-					resp.Contents = append(resp.Contents, Content{Text: txt})
-				}
-				textBuffer.Reset()
-			case "sdt":
-				if inComp && currentComp != nil {
-					resp.SideColumn = append(resp.SideColumn, *currentComp)
-					currentComp = nil
-				}
-				inComp = false
-			}
-
-		case xml.CharData:
-			txt := strings.TrimSpace(string(se))
-			if txt == "" {
-				continue
-			}
-			textBuffer.WriteString(txt + " ")
-
-			if inComp && currentComp != nil {
-				if currentComp.ElementHead == "" {
-					currentComp.ElementHead = txt
-				} else {
-					currentComp.ElementText += txt + " "
-				}
-			}
-		}
-	}
-
-	return resp, nil
-}
 func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, error) {
 	resp := ResponseBody{
 		SideColumn: []Components{},
@@ -522,37 +307,6 @@ func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, 
 	return resp, nil
 }
 
-// returns all the content in string array
-func extractTable(decoder *xml.Decoder, start *xml.StartElement) []string {
-	var texts []string
-	depth := 1
-	for depth > 0 {
-		tok, _ := decoder.Token()
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local == "tbl" {
-				depth++
-			}
-			if t.Name.Local == "t" {
-				var txt string
-				_ = decoder.DecodeElement(&txt, &t)
-				txt = strings.TrimSpace(txt)
-				if txt != "" {
-					texts = append(texts, txt)
-				}
-			}
-			if t.Name.Local == "sdt" {
-				//handle the component  control tag here
-				log.Println("abhishek: sd found")
-			}
-		case xml.EndElement:
-			if t.Name.Local == "tbl" {
-				depth--
-			}
-		}
-	}
-	return texts
-}
 func extractTableContent2(decoder *xml.Decoder, start *xml.StartElement, rels map[string]string) []string {
 	var data []string
 	depth := 1
