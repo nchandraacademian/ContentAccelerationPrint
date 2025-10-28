@@ -220,7 +220,7 @@ func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, 
 						resp.SideColumn = append(resp.SideColumn, Components{
 							ComponentName:  "reading_strategy",
 							ElementHead:    tableData[i+1],
-							ElementText:    strings.Join(tableData[i+2:i+3], " "),
+							ElementText:    strings.Join(tableData[i+2:i+4], " "),
 							ImageReference: "resources/images" + tableData[i+4][11:],
 						})
 					case strings.Contains(label, "content"):
