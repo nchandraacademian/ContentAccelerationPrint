@@ -25,7 +25,11 @@ func main() {
 }
 
 func uploadHandler(writer http.ResponseWriter, request *http.Request) {
-	request.ParseMultipartForm(20 << 20)
+	err := request.ParseMultipartForm(20 << 20)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	// retrieve the docx file
 	file, handler, err := request.FormFile("docxFile")
@@ -41,7 +45,12 @@ func uploadHandler(writer http.ResponseWriter, request *http.Request) {
 		http.Error(writer, "Unable to save the file", http.StatusInternalServerError)
 		return
 	}
-	defer dst.Close()
+	defer func(dst *os.File) {
+		err := dst.Close()
+		if err != nil {
+
+		}
+	}(dst)
 
 	// copy the content of the file
 	_, err = io.Copy(dst, file)
@@ -51,38 +60,56 @@ func uploadHandler(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	// Extract images
-	extractImages("resources/uploaded/"+handler.Filename, "resources/images")
-	defer file.Close()
+	extractImages(writer, "resources/uploaded/"+handler.Filename, "resources/images")
+	defer func(dst *os.File) {
+		err := dst.Close()
+		if err != nil {
+			http.Error(writer, "Unable to close the file", http.StatusInternalServerError)
+		}
+	}(dst)
 
-	//xmlContent, err := getDocumentXML("resources/uploaded/" + handler.Filename)
-	//os.WriteFile("resources/output/document.xml", []byte(xmlContent), 0644)
-	//response, err := ExtractDocxData("resources/output/document.xml")
+	// xmlContent, err := getDocumentXML("resources/uploaded/" + handler.Filename)
+	// os.WriteFile("resources/output/document.xml", []byte(xmlContent), 0644)
+	// response, err := ExtractDocxData("resources/output/document.xml")
 
 	docXML, relXML, _, err := extractXMLFiles("resources/uploaded/" + handler.Filename)
 	if err != nil {
 		panic(err)
 	}
-	defer docXML.Close()
+	defer func(docXML io.ReadCloser) {
+		err := docXML.Close()
+		if err != nil {
+			http.Error(writer, "Unable to close the document", http.StatusInternalServerError)
+		}
+	}(docXML)
 	defer func() {
 		if relXML != nil {
-			relXML.Close()
+			defer func(relXML io.ReadCloser) {
+				err := relXML.Close()
+				if err != nil {
+					http.Error(writer, "Unable to close the document", http.StatusInternalServerError)
+				}
+			}(relXML)
 		}
 	}()
-	rels := map[string]string{}
+	relations := map[string]string{}
 	if relXML != nil {
-		rels = loadRelationships(relXML)
+		relations = loadRelationships(relXML)
 	}
-	resp, err := parseDocumentXML2(docXML, rels)
+	resp, err := parseDocumentXML2(docXML, relations)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("%+v\n", resp)
 
 	writer.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(writer).Encode(resp)
+	err = json.NewEncoder(writer).Encode(resp)
+	if err != nil {
+		return
+	}
 }
 
-func extractImages(docxPath string, outputDir string) {
+func extractImages(writer http.ResponseWriter, docxPath string, outputDir string) {
 
 	// create an output directory if not exist
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
@@ -94,7 +121,12 @@ func extractImages(docxPath string, outputDir string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer reader.Close()
+	defer func(reader *zip.ReadCloser) {
+		err := reader.Close()
+		if err != nil {
+			http.Error(writer, "Unable to close the archive", http.StatusInternalServerError)
+		}
+	}(reader)
 
 	for _, file := range reader.File {
 		// Filter for image files by extension
@@ -108,16 +140,22 @@ func extractImages(docxPath string, outputDir string) {
 			outPath := filepath.Join(outputDir, filepath.Base(file.Name))
 			outFile, err := os.Create(outPath)
 			if err != nil {
-				rc.Close()
+				err := rc.Close()
+				if err != nil {
+					return
+				}
 				log.Fatal(err)
 			}
 
 			//	copy bytes directly
 			_, err = io.Copy(outFile, rc)
-			rc.Close()
-			outFile.Close()
+			err = rc.Close()
 			if err != nil {
-				log.Fatal(err)
+				return
+			}
+			err = outFile.Close()
+			if err != nil {
+				return
 			}
 		}
 	}
@@ -145,23 +183,26 @@ func extractXMLFiles(docxPath string) (docXML, relXML io.ReadCloser, mediaBase s
 	}
 
 	if docXML == nil {
-		r.Close()
+		err := r.Close()
+		if err != nil {
+			return nil, nil, "", err
+		}
 		return nil, nil, "", fmt.Errorf("document.xml not found")
 	}
 	return docXML, relXML, mediaBase, nil
 }
 func loadRelationships(relXML io.Reader) map[string]string {
-	rels := Relationships{}
+	relationships := Relationships{}
 	decoder := xml.NewDecoder(relXML)
-	_ = decoder.Decode(&rels)
+	_ = decoder.Decode(&relationships)
 	result := map[string]string{}
-	for _, r := range rels.Items {
+	for _, r := range relationships.Items {
 		result[r.ID] = "word/" + r.Target
 	}
 	return result
 }
 
-func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, error) {
+func parseDocumentXML2(docXML io.Reader, relations map[string]string) (ResponseBody, error) {
 	resp := ResponseBody{
 		SideColumn: []Components{},
 		Contents:   []Content{},
@@ -194,7 +235,7 @@ func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, 
 
 			// ---------- TABLES ----------
 			case "tbl":
-				tableData := extractTableContent2(decoder, &se, rels)
+				tableData := extractTableContent2(decoder, relations)
 				if len(tableData) == 0 {
 					continue
 				}
@@ -246,7 +287,7 @@ func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, 
 			case "blip":
 				for _, a := range se.Attr {
 					if a.Name.Local == "embed" && currentComp != nil {
-						currentComp.ImageReference = rels[a.Value]
+						currentComp.ImageReference = relations[a.Value]
 					}
 				}
 
@@ -307,7 +348,7 @@ func parseDocumentXML2(docXML io.Reader, rels map[string]string) (ResponseBody, 
 	return resp, nil
 }
 
-func extractTableContent2(decoder *xml.Decoder, start *xml.StartElement, rels map[string]string) []string {
+func extractTableContent2(decoder *xml.Decoder, rels map[string]string) []string {
 	var data []string
 	depth := 1
 
@@ -348,7 +389,7 @@ func extractTableContent2(decoder *xml.Decoder, start *xml.StartElement, rels ma
 
 			case "sdt":
 				log.Println("found <sdt> inside table")
-				parseSdt(decoder, &t, &data)
+				parseSdt(decoder, &data)
 
 			case "blip":
 				for _, a := range t.Attr {
@@ -366,7 +407,7 @@ func extractTableContent2(decoder *xml.Decoder, start *xml.StartElement, rels ma
 	}
 	return data
 }
-func parseSdt(decoder *xml.Decoder, start *xml.StartElement, collector *[]string) {
+func parseSdt(decoder *xml.Decoder, collector *[]string) {
 	depth := 1
 	for depth > 0 {
 		tok, _ := decoder.Token()
